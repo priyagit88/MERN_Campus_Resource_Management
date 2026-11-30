@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import api from '../services/api';
+import TimetableGrid from '../components/TimetableGrid';
 import { useAuth } from '../context/AuthContext';
 
 // Helper time slots generator for college hours (9:00 AM to 4:30 PM)
@@ -51,6 +52,7 @@ const Bookings = () => {
 
     // Timetables Management state
     const [insertedTimetables, setInsertedTimetables] = useState([]);
+    const [timetableLayouts, setTimetableLayouts] = useState([]);
     const [showManageTimetablesModal, setShowManageTimetablesModal] = useState(false);
     const [deletingTimetable, setDeletingTimetable] = useState(false);
 
@@ -77,10 +79,13 @@ const Bookings = () => {
     const [bookingError, setBookingError] = useState('');
 
     // Timetable Upload state (moved from Admin)
-    const [semester, setSemester] = useState('Sem 5');
     const [semStartDate, setSemStartDate] = useState('');
     const [semEndDate, setSemEndDate] = useState('');
-    const [ttFile, setTtFile] = useState(null);
+    const [ttFiles, setTtFiles] = useState([]);
+    const [clashes, setClashes] = useState([]);
+    const [fileReports, setFileReports] = useState([]);
+    const [clashTitle, setClashTitle] = useState('');
+    const [checkingClashes, setCheckingClashes] = useState(false);
     const [uploading, setUploading] = useState(false);
     const [uploadResult, setUploadResult] = useState(null);
     const [uploadError, setUploadError] = useState('');
@@ -119,6 +124,8 @@ const Bookings = () => {
         try {
             const res = await api.get('/admin/timetables');
             setInsertedTimetables(res.data.timetables || []);
+            const lay = await api.get('/admin/timetable/layouts');
+            setTimetableLayouts(lay.data || []);
         } catch (err) {
             console.error("Error fetching timetables", err);
         }
@@ -153,7 +160,10 @@ const Bookings = () => {
     const handleOpenUploadModal = () => {
         setUploadError('');
         setUploadResult(null);
-        setTtFile(null);
+        setTtFiles([]);
+        setClashes([]);
+        setFileReports([]);
+        setClashTitle('');
         setShowUploadModal(true);
     };
 
@@ -403,8 +413,8 @@ const Bookings = () => {
     };
 
     // Timetable Upload Handlers
-    const handleDownloadSample = (format = 'xlsx') => {
-        const fileName = format === 'xlsx' ? 'Sample_MCA_Timetable.xlsx' : 'Sample_MCA_Timetable.csv';
+    const handleDownloadSample = () => {
+        const fileName = 'Timetable_Format_Demo.xlsx';
         const link = document.createElement('a');
         link.setAttribute('href', `/${fileName}`);
         link.setAttribute('download', fileName);
@@ -413,13 +423,15 @@ const Bookings = () => {
         document.body.removeChild(link);
     };
 
-    const handleUploadSubmit = async (e) => {
-        e.preventDefault();
+    const handleUploadSubmit = async (e, force = false) => {
+        if (e && e.preventDefault) e.preventDefault();
         setUploadError('');
         setUploadResult(null);
+        setClashes([]);
+        setFileReports([]);
 
-        if (!ttFile) {
-            setUploadError('Please select an Excel or CSV file to upload.');
+        if (ttFiles.length === 0) {
+            setUploadError('Please select one or more Excel timetable files to upload.');
             return;
         }
 
@@ -429,10 +441,10 @@ const Bookings = () => {
         }
 
         const formData = new FormData();
-        formData.append('file', ttFile);
-        formData.append('semester', semester);
+        ttFiles.forEach(f => formData.append('files', f));
         formData.append('startDate', semStartDate);
         formData.append('endDate', semEndDate);
+        formData.append('force', force ? 'true' : 'false');
 
         setUploading(true);
 
@@ -441,13 +453,36 @@ const Bookings = () => {
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
             setUploadResult(res.data);
-            alert(res.data.message || 'Timetable uploaded and automatic bookings generated!');
+            if (res.data.clashes?.length) {
+                setClashes(res.data.clashes);
+                setClashTitle('Saved with clashes');
+            }
             fetchBookings();
             fetchTimetables();
         } catch (err) {
-            setUploadError(err.response?.data?.error || 'Failed to upload timetable');
+            const data = err.response?.data;
+            setUploadError(data?.error || 'Failed to upload timetable');
+            if (data?.clashes) { setClashes(data.clashes); setClashTitle('Clashes found in the uploaded timetables'); }
+            if (data?.files) setFileReports(data.files);
         } finally {
             setUploading(false);
+        }
+    };
+
+    const handleCheckAllClashes = async () => {
+        setCheckingClashes(true);
+        setUploadError('');
+        setUploadResult(null);
+        setFileReports([]);
+        try {
+            const res = await api.get('/admin/timetable/clashes');
+            setClashes(res.data.clashes);
+            setClashTitle(`Clash check of all stored timetables (${res.data.timetables.join(', ') || 'none uploaded'})`);
+            if (res.data.clashes.length === 0) setUploadResult({ message: `No clashes between the ${res.data.timetables.length} stored timetable(s).` });
+        } catch (err) {
+            setUploadError(err.response?.data?.error || 'Failed to check clashes');
+        } finally {
+            setCheckingClashes(false);
         }
     };
 
@@ -577,40 +612,63 @@ const Bookings = () => {
 
     const DAYS_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-    const getTimetableEntries = (semFilter = 'ALL') => {
-        const seen = new Set();
-        const entries = [];
-        const sourceBookings = semFilter === 'ALL'
-            ? timetableBookings
-            : timetableBookings.filter(b => b.semester === semFilter);
+    const fmtSlotTime = (hhmm) => new Date(`2000-01-01T${String(hhmm).slice(0, 5)}:00`)
+        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-        sourceBookings.forEach(b => {
-            const start = new Date(b.start_time);
-            const dayName = start.toLocaleDateString('en-US', { weekday: 'long' });
-            const startTimeStr = start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            const endTimeStr = new Date(b.end_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            const key = `${dayName}-${startTimeStr}-${endTimeStr}-${b.resource_name}-${b.subject || b.purpose}`;
-            if (!seen.has(key)) {
-                seen.add(key);
+    const getTimetableEntries = (semFilter = 'ALL') => {
+        const entries = [];
+        const storedSlots = insertedTimetables
+            .filter(t => semFilter === 'ALL' || t.semester === semFilter)
+            .flatMap(t => t.entries || []);
+
+        if (storedSlots.length > 0) {
+            // Weekly slots exactly as uploaded from the Excel sheet (theory classes AND labs, with batches)
+            storedSlots.forEach(e => {
                 entries.push({
-                    day: dayName,
-                    time: `${startTimeStr} - ${endTimeStr}`,
-                    room: b.resource_name,
-                    subject: b.subject || b.purpose || '-',
-                    teacher: b.teacher || '-',
-                    semester: b.semester || '-'
+                    day: DAYS_ORDER[e.day_of_week - 1] || 'Sunday',
+                    time: `${fmtSlotTime(e.start_time)} - ${fmtSlotTime(e.end_time)}`,
+                    sortKey: String(e.start_time).slice(0, 5),
+                    room: e.resource?.name || '-',
+                    subject: e.subject || '-',
+                    teacher: e.teacher || '-',
+                    semester: e.semester || '-'
                 });
-            }
-        });
-        // Sort by day order, then by time
+            });
+        } else {
+            const seen = new Set();
+            const sourceBookings = semFilter === 'ALL'
+                ? timetableBookings
+                : timetableBookings.filter(b => b.semester === semFilter);
+            sourceBookings.forEach(b => {
+                const start = new Date(b.start_time);
+                const dayName = start.toLocaleDateString('en-US', { weekday: 'long' });
+                const startTimeStr = start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const endTimeStr = new Date(b.end_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const key = `${dayName}-${startTimeStr}-${endTimeStr}-${b.resource_name}-${b.subject || b.purpose}`;
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    entries.push({
+                        day: dayName,
+                        time: `${startTimeStr} - ${endTimeStr}`,
+                        sortKey: `${String(start.getHours()).padStart(2, '0')}:${String(start.getMinutes()).padStart(2, '0')}`,
+                        room: b.resource_name,
+                        subject: b.subject || b.purpose || '-',
+                        teacher: b.teacher || '-',
+                        semester: b.semester || '-'
+                    });
+                }
+            });
+        }
+        // Sort by day order, then by start time, then by room
         entries.sort((a, b) => {
             const dayDiff = DAYS_ORDER.indexOf(a.day) - DAYS_ORDER.indexOf(b.day);
             if (dayDiff !== 0) return dayDiff;
-            return a.time.localeCompare(b.time);
+            return a.sortKey.localeCompare(b.sortKey) || String(a.room).localeCompare(String(b.room));
         });
         return entries;
     };
 
+    const layoutsToShow = timetableLayouts.filter(l => viewTimetableSemester === 'ALL' || l.label === viewTimetableSemester);
     const timetableEntries = getTimetableEntries(viewTimetableSemester);
     // Group by day for display
     const timetableByDay = DAYS_ORDER.reduce((acc, day) => {
@@ -764,6 +822,7 @@ const Bookings = () => {
                             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '15px' }}>
                                 Individual room reservations created manually by faculty, students, or administrators.
                             </p>
+                            <div className="table-scroll">
                             <table>
                                 <thead>
                                     <tr>
@@ -804,7 +863,7 @@ const Bookings = () => {
                                                     )}
                                                 </td>
                                                 <td style={{ whiteSpace: 'nowrap' }}>{getStatusBadge(b)}</td>
-                                                <td style={{ whiteSpace: 'nowrap' }}>
+                                                <td>
                                                     {ongoing ? (
                                                         <button 
                                                             className="cta-btn" 
@@ -814,7 +873,7 @@ const Bookings = () => {
                                                             <span className="material-icons" style={{ fontSize: '16px' }}>check_circle</span> Finish Early
                                                         </button>
                                                     ) : (
-                                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
                                                             {isAdmin && b.status === 'PENDING' && (
                                                                 <>
                                                                     <button 
@@ -897,6 +956,7 @@ const Bookings = () => {
                                     )}
                                 </tbody>
                             </table>
+                            </div>
                         </div>
                     )}
                 </div>
@@ -1099,32 +1159,35 @@ const Bookings = () => {
                 </div>
             )}
 
-            {/* Quick Upload Timetable Modal (for header button fast access) */}
+            {/* Upload Timetables Modal (multiple Excel files, clash checked) */}
             {showUploadModal && isAdmin && (
                 <div className="modal-overlay" onClick={() => setShowUploadModal(false)}>
-                    <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px' }}>
+                    <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '860px', maxHeight: '90vh', overflowY: 'auto' }}>
                         <span className="close-modal" onClick={() => setShowUploadModal(false)}>&times;</span>
-                        <h3>Quick Upload Semester Timetable</h3>
+                        <h3>Upload Class Timetables</h3>
                         <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '4px', marginBottom: '15px' }}>
-                            Upload an Excel sheet (.xlsx, .csv) to auto-book classrooms for the entire semester.
+                            Upload one Excel file per semester &amp; section (e.g. Sem 1 A, Sem 1 B, Sem 3 A, Sem 3 B) in the official
+                            "Class TimeTable" layout. The files are checked against each other and against already-uploaded timetables
+                            for <strong>faculty</strong> and <strong>classroom</strong> clashes (same day, overlapping time).
                         </p>
 
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginBottom: '15px' }}>
-                            <button 
-                                type="button" 
-                                className="filter-btn" 
-                                onClick={() => handleDownloadSample('xlsx')}
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginBottom: '15px' }}>
+                            <button
+                                type="button"
+                                className="filter-btn"
+                                onClick={handleDownloadSample}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', background: 'rgba(16, 185, 129, 0.1)', color: '#059669', borderColor: '#10b981', fontWeight: 600 }}
                             >
-                                <span className="material-icons" style={{ fontSize: '18px' }}>description</span> Download Sample Excel (.xlsx)
+                                <span className="material-icons" style={{ fontSize: '18px' }}>description</span> Download Demo Timetable Format (.xlsx)
                             </button>
-                            <button 
-                                type="button" 
-                                className="filter-btn" 
-                                onClick={() => handleDownloadSample('csv')}
+                            <button
+                                type="button"
+                                className="filter-btn"
+                                onClick={handleCheckAllClashes}
+                                disabled={checkingClashes}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}
                             >
-                                <span className="material-icons" style={{ fontSize: '18px' }}>download</span> Download CSV
+                                <span className="material-icons" style={{ fontSize: '18px' }}>rule</span> {checkingClashes ? 'Checking...' : 'Check Clashes in Uploaded Timetables'}
                             </button>
                         </div>
 
@@ -1137,45 +1200,105 @@ const Bookings = () => {
                             </div>
                         )}
 
+                        {fileReports.length > 0 && (
+                            <div style={{ marginBottom: '15px', fontSize: '0.85rem' }}>
+                                {fileReports.filter(f => f.errors?.length || f.warnings?.length).map((f, i) => (
+                                    <div key={i} style={{ padding: '10px 14px', borderRadius: '8px', marginBottom: '8px', background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e' }}>
+                                        <strong>{f.filename}</strong>{f.label ? ` (${f.label})` : ''}
+                                        <ul style={{ marginLeft: '18px', marginTop: '4px' }}>
+                                            {f.errors.map((m, j) => <li key={`e${j}`} style={{ color: '#991b1b' }}>{m}</li>)}
+                                            {f.warnings.map((m, j) => <li key={`w${j}`}>{m}</li>)}
+                                        </ul>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
                         {uploadResult && (
                             <div style={{
                                 padding: '12px 16px', borderRadius: '8px', marginBottom: '15px', fontSize: '0.9rem',
                                 backgroundColor: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0'
                             }}>
                                 <strong>{uploadResult.message}</strong>
-                                <ul style={{ marginTop: '8px', marginLeft: '20px', fontSize: '0.85rem' }}>
-                                    <li>Timetable Entries Parsed: {uploadResult.timetableEntriesParsed}</li>
-                                    <li>Automatic Classroom Bookings Created: {uploadResult.bookingsCreated}</li>
-                                    {uploadResult.conflictsSkipped > 0 && <li>Conflicts Skipped: {uploadResult.conflictsSkipped}</li>}
-                                </ul>
+                                {uploadResult.timetables && (
+                                    <ul style={{ marginTop: '8px', marginLeft: '20px', fontSize: '0.85rem' }}>
+                                        {uploadResult.timetables.map(t => (
+                                            <li key={t.label}>{t.label} ({t.classroom}): {t.classSlots} class slots, {t.events} activities, {t.courses} courses</li>
+                                        ))}
+                                        {uploadResult.sharedSessionsMerged > 0 && <li>Shared sessions (e.g. electives common to sections) merged: {uploadResult.sharedSessionsMerged}</li>}
+                                        {uploadResult.conflictsSkipped > 0 && <li>Bookings skipped because of existing reservations: {uploadResult.conflictsSkipped}</li>}
+                                        {uploadResult.warnings?.map((w, i) => <li key={`w${i}`} style={{ color: '#92400e' }}>{w}</li>)}
+                                    </ul>
+                                )}
                             </div>
                         )}
 
-                        <form onSubmit={(e) => { handleUploadSubmit(e); }}>
-                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '15px' }}>
-                                <div className="form-group">
-                                    <label>Semester Name</label>
-                                    <input type="text" placeholder="e.g. Sem 5" value={semester} onChange={e => setSemester(e.target.value)} required />
+                        {clashes.length > 0 && (
+                            <div style={{ marginBottom: '15px', border: '1px solid #fca5a5', borderRadius: '8px', overflow: 'hidden' }}>
+                                <div style={{ background: '#fee2e2', color: '#991b1b', padding: '10px 14px', fontWeight: 600, fontSize: '0.9rem' }}>
+                                    {clashTitle}: {clashes.length} clash{clashes.length > 1 ? 'es' : ''}
+                                    {' '}({clashes.filter(c => c.type === 'FACULTY').length} faculty, {clashes.filter(c => c.type === 'ROOM').length} classroom)
                                 </div>
+                                <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
+                                    <table style={{ fontSize: '0.8rem' }}>
+                                        <thead>
+                                            <tr><th>Type</th><th>When</th><th>Reason for clash</th></tr>
+                                        </thead>
+                                        <tbody>
+                                            {clashes.map((c, i) => (
+                                                <tr key={i}>
+                                                    <td>
+                                                        <span className="status-badge" style={{ background: c.type === 'FACULTY' ? 'rgba(245, 158, 11, 0.15)' : 'rgba(239, 68, 68, 0.12)', color: c.type === 'FACULTY' ? '#b45309' : '#b91c1c' }}>
+                                                            {c.type === 'FACULTY' ? 'Faculty' : 'Classroom'}
+                                                        </span>
+                                                    </td>
+                                                    <td>{c.dayName}<br />{c.start} - {c.end}</td>
+                                                    <td>
+                                                        <strong>{c.subject}</strong> - {c.type === 'FACULTY' ? 'faculty double-booked' : 'classroom double-booked'}
+                                                        <div style={{ marginTop: '4px', color: 'var(--text-muted)' }}>{c.reason}</div>
+                                                    </td>
+                                                    </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+
+                        <form onSubmit={(e) => handleUploadSubmit(e, false)}>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px' }}>
                                 <div className="form-group">
-                                    <label>Start Date</label>
+                                    <label>Semester Start Date</label>
                                     <input type="date" value={semStartDate} onChange={e => setSemStartDate(e.target.value)} required />
                                 </div>
                                 <div className="form-group">
-                                    <label>End Date</label>
+                                    <label>Semester End Date</label>
                                     <input type="date" value={semEndDate} onChange={e => setSemEndDate(e.target.value)} required />
                                 </div>
                             </div>
                             <div className="form-group">
-                                <label>Select Timetable File (.xlsx, .xls, .csv)</label>
-                                <input 
-                                    type="file" accept=".xlsx, .xls, .csv" onChange={e => setTtFile(e.target.files[0])} required
+                                <label>Select Timetable Files (.xlsx) - you can select several at once</label>
+                                <input
+                                    type="file" accept=".xlsx, .xls, .csv" multiple
+                                    onChange={e => { setTtFiles(Array.from(e.target.files)); setClashes([]); setFileReports([]); }} required
                                     style={{ padding: '10px', border: '2px dashed var(--border-color)', borderRadius: '8px', background: 'rgba(0,0,0,0.02)', width: '100%', cursor: 'pointer' }}
                                 />
+                                {ttFiles.length > 0 && (
+                                    <small style={{ color: 'var(--text-muted)' }}>{ttFiles.length} file(s): {ttFiles.map(f => f.name).join(', ')}</small>
+                                )}
                             </div>
                             <button type="submit" className="cta-btn" disabled={uploading} style={{ width: '100%', justifyContent: 'center' }}>
-                                {uploading ? 'Processing Timetable...' : 'Upload & Auto-Book Classrooms'}
+                                {uploading ? 'Checking & Processing Timetables...' : 'Check Clashes & Upload'}
                             </button>
+                            {clashes.length > 0 && !uploadResult && (
+                                <button
+                                    type="button" className="cancel-btn" disabled={uploading}
+                                    onClick={() => { if (confirm('Upload these timetables even though they clash? The clashing slots will be stored as they are.')) handleUploadSubmit(null, true); }}
+                                    style={{ width: '100%', marginTop: '10px', justifyContent: 'center' }}
+                                >
+                                    Upload Anyway (keep clashes)
+                                </button>
+                            )}
                         </form>
                     </div>
                 </div>
@@ -1316,12 +1439,12 @@ const Bookings = () => {
             {/* View Current Timetable Modal */}
             {showTimetableView && (
                 <div className="modal-overlay" onClick={() => setShowTimetableView(false)}>
-                    <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '900px', maxHeight: '85vh', overflow: 'auto' }}>
+                    <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '1100px', maxHeight: '88vh', overflow: 'auto' }}>
                         <span className="close-modal" onClick={() => setShowTimetableView(false)}>&times;</span>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '8px' }}>
                             <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
                                 <span className="material-icons" style={{ color: '#0891b2' }}>calendar_month</span>
-                                Weekly Timetable Matrix
+                                Class Timetable
                             </h3>
                             {isAdmin && (
                                 <div style={{ display: 'flex', gap: '8px' }}>
@@ -1383,72 +1506,81 @@ const Bookings = () => {
                             ) : null}
                         </p>
 
-                        {Object.keys(timetableByDay).length === 0 ? (
-                            <div style={{ textAlign: 'center', padding: '40px 20px', color: 'var(--text-muted)' }}>
-                                <span className="material-icons" style={{ fontSize: '48px', opacity: 0.4 }}>event_busy</span>
-                                <p>No timetable classes found {viewTimetableSemester !== 'ALL' ? `for ${viewTimetableSemester}` : ''}.</p>
-                            </div>
+                        {layoutsToShow.length > 0 ? (
+                            layoutsToShow.map(l => <TimetableGrid key={l.id || l.label} layout={l} />)
                         ) : (
-                            Object.entries(timetableByDay).map(([day, entries]) => (
-                                <div key={day} style={{ marginBottom: '20px' }}>
-                                    <h4 style={{ 
-                                        margin: '0 0 10px 0', 
-                                        padding: '8px 14px', 
-                                        background: 'linear-gradient(135deg, rgba(8, 145, 178, 0.08), rgba(99, 102, 241, 0.08))',
-                                        borderRadius: '8px',
-                                        color: '#0891b2',
-                                        fontSize: '0.95rem',
-                                        fontWeight: 600,
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        gap: '8px'
-                                    }}>
-                                        <span className="material-icons" style={{ fontSize: '18px' }}>today</span>
-                                        {day}
-                                        <span style={{ 
-                                            background: '#0891b2', color: '#fff', borderRadius: '10px', 
-                                            padding: '1px 8px', fontSize: '0.75rem', fontWeight: 500 
-                                        }}>
-                                            {entries.length} {entries.length === 1 ? 'class' : 'classes'}
-                                        </span>
-                                    </h4>
-                                    <table>
-                                        <thead>
-                                            <tr>
-                                                <th>Time</th>
-                                                <th>Room</th>
-                                                <th>Subject</th>
-                                                <th>Teacher</th>
-                                                {availableSemesters.length > 1 && <th>Semester</th>}
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {entries.map((e, i) => (
-                                                <tr key={i}>
-                                                    <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>{e.time}</td>
-                                                    <td>
-                                                        <span style={{ 
-                                                            background: 'rgba(99, 102, 241, 0.1)', 
-                                                            color: '#4f46e5', 
-                                                            padding: '2px 8px', 
-                                                            borderRadius: '6px', 
-                                                            fontSize: '0.85rem',
-                                                            fontWeight: 500
-                                                        }}>
-                                                            {e.room}
-                                                        </span>
-                                                    </td>
-                                                    <td>{e.subject}</td>
-                                                    <td style={{ color: 'var(--text-muted)' }}>{e.teacher}</td>
-                                                    {availableSemesters.length > 1 && (
-                                                        <td style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{e.semester}</td>
-                                                    )}
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
+                            <>
+                        {Object.keys(timetableByDay).length === 0 ? (
+                                <div style={{ textAlign: 'center', padding: '40px 20px', color: 'var(--text-muted)' }}>
+                                    <span className="material-icons" style={{ fontSize: '48px', opacity: 0.4 }}>event_busy</span>
+                                    <p>No timetable classes found {viewTimetableSemester !== 'ALL' ? `for ${viewTimetableSemester}` : ''}.</p>
                                 </div>
-                            ))
+                            ) : (
+                                Object.entries(timetableByDay).map(([day, entries]) => (
+                                    <div key={day} style={{ marginBottom: '20px' }}>
+                                        <h4 style={{ 
+                                            margin: '0 0 10px 0', 
+                                            padding: '8px 14px', 
+                                            background: 'linear-gradient(135deg, rgba(8, 145, 178, 0.08), rgba(99, 102, 241, 0.08))',
+                                            borderRadius: '8px',
+                                            color: '#0891b2',
+                                            fontSize: '0.95rem',
+                                            fontWeight: 600,
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: '8px'
+                                        }}>
+                                            <span className="material-icons" style={{ fontSize: '18px' }}>today</span>
+                                            {day}
+                                            <span style={{ 
+                                                background: '#0891b2', color: '#fff', borderRadius: '10px', 
+                                                padding: '1px 8px', fontSize: '0.75rem', fontWeight: 500 
+                                            }}>
+                                                {entries.length} {entries.length === 1 ? 'class' : 'classes'}
+                                            </span>
+                                        </h4>
+                                        <table>
+                                            <thead>
+                                                <tr>
+                                                    <th>Time</th>
+                                                    <th>Room</th>
+                                                    <th>Subject</th>
+                                                    <th>Teacher</th>
+                                                    {availableSemesters.length > 1 && <th>Semester</th>}
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {entries.map((e, i) => (
+                                                    <tr key={i}>
+                                                        <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>{e.time}</td>
+                                                        <td>
+                                                            <span style={{ 
+                                                                background: 'rgba(99, 102, 241, 0.1)', 
+                                                                color: '#4f46e5', 
+                                                                padding: '2px 8px', 
+                                                                borderRadius: '6px', 
+                                                                fontSize: '0.85rem',
+                                                                fontWeight: 500
+                                                            }}>
+                                                                {e.room}
+                                                            </span>
+                                                            {/^LAB|LAB$/i.test(e.room) && (
+                                                                <span style={{ marginLeft: '6px', background: 'rgba(16, 185, 129, 0.12)', color: '#059669', padding: '2px 6px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 600 }}>LAB</span>
+                                                            )}
+                                                        </td>
+                                                        <td>{e.subject}</td>
+                                                        <td style={{ color: 'var(--text-muted)' }}>{e.teacher}</td>
+                                                        {availableSemesters.length > 1 && (
+                                                            <td style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{e.semester}</td>
+                                                        )}
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                ))
+                            )}
+                            </>
                         )}
                     </div>
                 </div>
