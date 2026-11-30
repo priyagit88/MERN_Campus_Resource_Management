@@ -8,10 +8,13 @@ const defaultResources = [
     { name: 'MC005', type: 'CLASSROOM', capacity: 60, features: 'Projector, ICT Enabled' },
     { name: 'MC213', type: 'CLASSROOM', capacity: 60, features: 'Projector, Wifi' },
     { name: 'MC210', type: 'CLASSROOM', capacity: 60, features: 'Projector, Wifi' },
+    { name: 'MC211', type: 'CLASSROOM', capacity: 60, features: 'Projector, Wifi' },
+    { name: 'MC212', type: 'CLASSROOM', capacity: 60, features: 'Projector, Wifi' },
     { name: 'LAB1', type: 'LAB', capacity: 30, features: 'High-end PCs, AC' },
     { name: 'LAB2', type: 'LAB', capacity: 30, features: 'High-end PCs, AC' },
     { name: 'LAB3', type: 'LAB', capacity: 30, features: 'High-end PCs, AC' },
     { name: 'LAB4', type: 'LAB', capacity: 30, features: 'High-end PCs, AC' },
+    { name: 'LAB5', type: 'LAB', capacity: 30, features: 'High-end PCs, AC' },
     { name: 'LAB8', type: 'LAB', capacity: 30, features: 'High-end PCs, AC, Networking Racks' },
     { name: 'IOT LAB', type: 'LAB', capacity: 25, features: 'Microcontrollers, Sensors, High-Speed Internet' },
     { name: 'MCA SEMINAR HALL', type: 'HALL', capacity: 150, features: 'Audio-Visual System, Stage, AC' }
