@@ -114,3 +114,4 @@ npm run dev
 * **Booking Lifecycle**: `PENDING` -> `APPROVED` / `REJECTED`, early checkout release, and cancellation workflows.
 * **Timetable Sync & Excel Import**: Bulk-schedule recurring semester timetables using `.xlsx` or `.csv` files.
 * **Analytics & Utilization Reports**: Visual breakdown of room utilization hours and frequency.
+12345
