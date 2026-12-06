@@ -2,39 +2,8 @@ const Resource = require('../models/Resource');
 const Booking = require('../models/Booking');
 const Timetable = require('../models/Timetable');
 const User = require('../models/User');
-const xlsx = require('xlsx');
-
-// Helper to parse time strings like "09:00 AM", "9:00", "14:30" to { hours, minutes }
-const parseTimeString = (timeStr) => {
-    if (!timeStr) return null;
-    const str = String(timeStr).trim().toUpperCase();
-    const isPM = str.includes('PM');
-    const isAM = str.includes('AM');
-    const cleanStr = str.replace(/(AM|PM)/g, '').trim();
-    const parts = cleanStr.split(':');
-    if (parts.length < 2) return null;
-    let hours = parseInt(parts[0], 10);
-    let minutes = parseInt(parts[1], 10) || 0;
-    if (isPM && hours < 12) hours += 12;
-    if (isAM && hours === 12) hours = 0;
-    return { hours, minutes };
-};
-
-// Helper to parse Day name to integer (Sunday = 0, Monday = 1, ... Saturday = 6)
-const parseDayOfWeek = (dayStr) => {
-    if (!dayStr) return null;
-    const str = String(dayStr).trim().toLowerCase();
-    if (str.includes('mon')) return 1;
-    if (str.includes('tue')) return 2;
-    if (str.includes('wed')) return 3;
-    if (str.includes('thu')) return 4;
-    if (str.includes('fri')) return 5;
-    if (str.includes('sat')) return 6;
-    if (str.includes('sun')) return 0;
-    const num = parseInt(str, 10);
-    if (!isNaN(num) && num >= 0 && num <= 6) return num;
-    return null;
-};
+const TimetableUpload = require('../models/TimetableUpload');
+const { parseTimetableWorkbook, detectClashes, roomKey } = require('../services/timetableParser');
 
 const addTimetable = async (req, res) => {
     const { resource_id, day_of_week, start_time, end_time, semester, subject, teacher } = req.body;
@@ -131,203 +100,186 @@ const syncTimetable = async (req, res) => {
 };
 
 const uploadTimetableExcel = async (req, res) => {
-    if (!req.file) {
-        return res.status(400).json({ error: 'Please select an Excel or CSV file to upload.' });
+    const files = req.files || (req.file ? [req.file] : []);
+    if (files.length === 0) {
+        return res.status(400).json({ error: 'Please select one or more Excel timetable files to upload.' });
     }
 
-    const { semester, startDate, endDate } = req.body;
+    const { startDate, endDate } = req.body;
+    const force = String(req.body.force || '').toLowerCase() === 'true';
 
     if (!startDate || !endDate) {
         return res.status(400).json({ error: 'Please specify the Semester Start Date and End Date.' });
     }
-
-    const startSemDate = new Date(startDate);
-    const endSemDate = new Date(endDate);
-
+    const [sy, sm, sd] = startDate.split('-').map(Number);
+    const [ey, em, ed] = endDate.split('-').map(Number);
+    const startSemDate = new Date(sy, sm - 1, sd);
+    const endSemDate = new Date(ey, em - 1, ed);
     if (isNaN(startSemDate.getTime()) || isNaN(endSemDate.getTime()) || startSemDate > endSemDate) {
         return res.status(400).json({ error: 'Invalid Semester Duration Date Range.' });
     }
 
     try {
-        const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
-        const sheetName = workbook.SheetNames[0];
-        const rawRows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
-
-        if (!rawRows || rawRows.length === 0) {
-            return res.status(400).json({ error: 'Uploaded Excel file contains no data rows.' });
-        }
-
-        // Fetch existing resources to match room names
-        const resources = await Resource.find();
-        const resourcesMap = new Map();
-        resources.forEach(r => {
-            const raw = r.name.trim().toLowerCase();
-            const noSpace = raw.replace(/\s+/g, '');
-            resourcesMap.set(raw, r._id);
-            resourcesMap.set(noSpace, r._id);
-
-            // Flexible aliases for MCA classrooms
-            if (raw === 'mc213' || noSpace === 'mc213') {
-                resourcesMap.set('213', r._id);
-                resourcesMap.set('mca213', r._id);
-                resourcesMap.set('mca 213', r._id);
-                resourcesMap.set('classroom 213', r._id);
-            }
-            if (raw === 'mc210' || noSpace === 'mc210') {
-                resourcesMap.set('210', r._id);
-                resourcesMap.set('mca210', r._id);
-                resourcesMap.set('mca 210', r._id);
-                resourcesMap.set('classroom 210', r._id);
-            }
-            if (raw === 'mc005' || noSpace === 'mc005') {
-                resourcesMap.set('005', r._id);
-                resourcesMap.set('mca005', r._id);
-            }
+        // 1. Parse every file
+        const fileResults = files.map(f => {
+            const parsed = parseTimetableWorkbook(f.buffer, f.originalname);
+            return { filename: f.originalname, ...parsed };
         });
+        const fileInfo = fileResults.map(r => ({ filename: r.filename, label: r.timetable ? r.timetable.label : null, errors: r.errors, warnings: r.warnings }));
 
-        const getRowVal = (row, ...aliases) => {
-            const keys = Object.keys(row);
-            for (const alias of aliases) {
-                const foundKey = keys.find(k => k.trim().toLowerCase() === alias.toLowerCase() || k.trim().toLowerCase().includes(alias.toLowerCase()));
-                if (foundKey && row[foundKey] !== undefined && row[foundKey] !== null) {
-                    return String(row[foundKey]).trim();
-                }
-            }
-            return '';
-        };
-
-        const parsedTimetableEntries = [];
-        const warnings = [];
-
-        rawRows.forEach((row, idx) => {
-            const rowNum = idx + 2;
-            const dayStr = getRowVal(row, 'day', 'day of week');
-            const roomStr = getRowVal(row, 'room', 'resource', 'classroom', 'hall', 'lab');
-            const subject = getRowVal(row, 'subject', 'course');
-            const teacher = getRowVal(row, 'teacher', 'subject teacher', 'instructor', 'faculty');
-            const semStr = getRowVal(row, 'semester', 'sem') || semester || 'General';
-
-            let startTimeStr = getRowVal(row, 'start time', 'starttime', 'start');
-            let endTimeStr = getRowVal(row, 'end time', 'endtime', 'end');
-            const timingsStr = getRowVal(row, 'timings', 'time', 'timing');
-
-            if ((!startTimeStr || !endTimeStr) && timingsStr) {
-                const parts = timingsStr.split(/[-to\u2013]/i);
-                if (parts.length >= 2) {
-                    startTimeStr = parts[0].trim();
-                    endTimeStr = parts[1].trim();
-                }
-            }
-
-            const dayOfWeek = parseDayOfWeek(dayStr);
-            const resourceId = resourcesMap.get(roomStr.toLowerCase()) || resourcesMap.get(roomStr.replace(/\s+/g, '').toLowerCase());
-
-            const startObj = parseTimeString(startTimeStr);
-            const endObj = parseTimeString(endTimeStr);
-
-            if (dayOfWeek === null) {
-                warnings.push(`Row ${rowNum}: Could not parse Day "${dayStr}"`);
-                return;
-            }
-            if (!resourceId) {
-                warnings.push(`Row ${rowNum}: Room/Resource "${roomStr}" not found in database`);
-                return;
-            }
-            if (!startObj || !endObj) {
-                warnings.push(`Row ${rowNum}: Could not parse start/end time "${startTimeStr} - ${endTimeStr}"`);
-                return;
-            }
-
-            const formattedStartTime = `${String(startObj.hours).padStart(2, '0')}:${String(startObj.minutes).padStart(2, '0')}:00`;
-            const formattedEndTime = `${String(endObj.hours).padStart(2, '0')}:${String(endObj.minutes).padStart(2, '0')}:00`;
-
-            parsedTimetableEntries.push({
-                resource_id: resourceId,
-                room_name: roomStr,
-                day_of_week: dayOfWeek,
-                start_obj: startObj,
-                end_obj: endObj,
-                start_time_str: formattedStartTime,
-                end_time_str: formattedEndTime,
-                semester: semStr,
-                subject: subject || 'Class',
-                teacher: teacher || ''
-            });
-        });
-
-        if (parsedTimetableEntries.length === 0) {
+        if (fileResults.some(r => !r.timetable)) {
             return res.status(400).json({
-                error: 'Failed to parse any valid timetable rows from Excel.',
-                warnings
+                error: 'Some files do not follow the timetable format. Nothing was uploaded.',
+                files: fileInfo
             });
         }
 
-        // Insert into Timetable collection
-        for (const entry of parsedTimetableEntries) {
-            await Timetable.create({
-                resource: entry.resource_id,
-                day_of_week: entry.day_of_week,
-                start_time: entry.start_time_str,
-                end_time: entry.end_time_str,
-                semester: entry.semester,
-                subject: entry.subject,
-                teacher: entry.teacher
+        const uploaded = fileResults.map(r => r.timetable);
+        const labels = uploaded.map(t => t.label);
+        const dupLabels = labels.filter((l, i) => labels.indexOf(l) !== i);
+        if (dupLabels.length > 0) {
+            return res.status(400).json({ error: `More than one file is for "${dupLabels[0]}". Upload one file per semester & section.`, files: fileInfo });
+        }
+
+        // 2. Clash check: new files vs each other AND vs already-uploaded timetables
+        //    (a stored timetable with the same label is being replaced, so it is excluded)
+        const existing = await TimetableUpload.find({ label: { $nin: labels } }).lean();
+        const clashes = detectClashes([...existing, ...uploaded]);
+
+        if (clashes.length > 0 && !force) {
+            return res.status(409).json({
+                error: `${clashes.length} clash(es) found between the timetables. Nothing was uploaded.`,
+                clashes,
+                files: fileInfo
             });
         }
 
-        // Auto-generate bookings across semester date range
-        let bookingsCreated = 0;
-        let conflictCount = 0;
+        // 3. Resolve rooms -> resources
+        const resources = await Resource.find();
+        const resourceByKey = new Map();
+        resources.forEach(r => resourceByKey.set(roomKey(r.name), r));
 
-        for (let d = new Date(startSemDate); d <= endSemDate; d.setDate(d.getDate() + 1)) {
-            const currentDayOfWeek = d.getDay();
-            const dayEntries = parsedTimetableEntries.filter(e => e.day_of_week === currentDayOfWeek);
+        // 4. Replace previous versions, then store
+        await Timetable.deleteMany({ semester: { $in: labels } });
+        await Booking.deleteMany({ status: 'TIMETABLE', semester: { $in: labels } });
+        await TimetableUpload.deleteMany({ label: { $in: labels } });
 
-            for (const entry of dayEntries) {
-                const bStart = new Date(d);
-                bStart.setHours(entry.start_obj.hours, entry.start_obj.minutes, 0, 0);
+        const summaries = [];
+        const warnings = [];
+        const slotDocs = [];
+        const bookingPlans = [];
 
-                const bEnd = new Date(d);
-                bEnd.setHours(entry.end_obj.hours, entry.end_obj.minutes, 0, 0);
-
-                const conflictCheck = await Booking.findOne({
-                    resource: entry.resource_id,
-                    status: { $nin: ['CANCELLED', 'REJECTED'] },
-                    start_time: { $lt: bEnd },
-                    end_time: { $gt: bStart }
-                });
-
-                if (!conflictCheck) {
-                    const purposeStr = entry.teacher ? `${entry.subject} - ${entry.teacher}` : entry.subject;
-                    await Booking.create({
-                        resource: entry.resource_id,
-                        user: req.user.id,
-                        start_time: bStart,
-                        end_time: bEnd,
-                        purpose: purposeStr,
-                        semester: entry.semester,
-                        subject: entry.subject,
-                        teacher: entry.teacher,
-                        status: 'TIMETABLE'
-                    });
-                    bookingsCreated++;
-                } else {
-                    conflictCount++;
+        for (const tt of uploaded) {
+            await TimetableUpload.create({ ...tt, startDate, endDate, uploaded_by: req.user.id });
+            let slots = 0;
+            for (const e of tt.entries) {
+                if (e.kind !== 'CLASS') continue;
+                const resource = resourceByKey.get(e.room);
+                if (!resource) {
+                    warnings.push(`${tt.label}: room "${e.room}" (${e.course}) does not exist in Resources, so no booking was created for it.`);
+                    continue;
                 }
+                const subject = e.courseName || e.course;
+                slotDocs.push({
+                    resource: resource._id, day_of_week: e.day,
+                    start_time: `${e.start}:00`, end_time: `${e.end}:00`,
+                    semester: tt.label, subject: e.batch ? `${subject} (${e.batch})` : subject, teacher: e.faculty
+                });
+                bookingPlans.push({ resource: resource._id, entry: e, semester: tt.label, subject });
+                slots++;
+            }
+            summaries.push({
+                label: tt.label, filename: tt.filename, classroom: tt.classroom,
+                classSlots: slots, events: tt.entries.filter(e => e.kind === 'EVENT').length,
+                courses: tt.courses.length
+            });
+        }
+        if (slotDocs.length) await Timetable.insertMany(slotDocs);
+
+        // 5. Generate dated bookings for the semester (conflict check done in memory)
+        const resourceIds = [...new Set(bookingPlans.map(p => String(p.resource)))];
+        const rangeEnd = new Date(endSemDate); rangeEnd.setDate(rangeEnd.getDate() + 1);
+        const busy = await Booking.find({
+            resource: { $in: resourceIds },
+            status: { $nin: ['CANCELLED', 'REJECTED'] },
+            start_time: { $lt: rangeEnd }, end_time: { $gt: startSemDate }
+        }).lean();
+        const busyByResource = new Map();
+        busy.forEach(b => {
+            const k = String(b.resource);
+            if (!busyByResource.has(k)) busyByResource.set(k, []);
+            busyByResource.get(k).push({ s: new Date(b.start_time).getTime(), e: new Date(b.end_time).getTime(), subject: b.subject });
+        });
+
+        const newBookings = [];
+        let conflictCount = 0;
+        let sharedCount = 0;
+        for (let d = new Date(startSemDate); d <= endSemDate; d.setDate(d.getDate() + 1)) {
+            const dow = d.getDay();
+            for (const p of bookingPlans) {
+                if (p.entry.day !== dow) continue;
+                const [sh, sMin] = p.entry.start.split(':').map(Number);
+                const [eh, eMin] = p.entry.end.split(':').map(Number);
+                const bStart = new Date(d); bStart.setHours(sh, sMin, 0, 0);
+                const bEnd = new Date(d); bEnd.setHours(eh, eMin, 0, 0);
+                const key = String(p.resource);
+                const list = busyByResource.get(key) || [];
+                const hit = list.find(x => x.s < bEnd.getTime() && x.e > bStart.getTime());
+                if (hit) {
+                    if (hit.subject === p.subject) sharedCount++; else conflictCount++;
+                    continue;
+                }
+                list.push({ s: bStart.getTime(), e: bEnd.getTime(), subject: p.subject });
+                busyByResource.set(key, list);
+                newBookings.push({
+                    resource: p.resource, user: req.user.id, start_time: bStart, end_time: bEnd,
+                    purpose: p.entry.faculty ? `${p.subject} - ${p.entry.faculty}` : p.subject,
+                    semester: p.semester, subject: p.subject, teacher: p.entry.faculty, status: 'TIMETABLE'
+                });
             }
         }
+        if (newBookings.length) await Booking.insertMany(newBookings);
+
+        fileResults.forEach((r, i) => { summaries[i].warnings = r.warnings; });
 
         res.json({
-            message: `Successfully processed ${parsedTimetableEntries.length} timetable entries and created ${bookingsCreated} classroom bookings.`,
-            timetableEntriesParsed: parsedTimetableEntries.length,
-            bookingsCreated,
+            message: `Uploaded ${uploaded.length} timetable(s): ${labels.join(', ')}. Created ${newBookings.length} classroom/lab bookings.`,
+            timetables: summaries,
+            timetableEntriesParsed: slotDocs.length,
+            bookingsCreated: newBookings.length,
             conflictsSkipped: conflictCount,
+            sharedSessionsMerged: sharedCount,
+            clashes,
             warnings
         });
-
     } catch (err) {
         console.error('Upload timetable excel error:', err);
         res.status(500).json({ error: err.message || 'Failed to process timetable Excel file' });
+    }
+};
+
+// Full timetable layouts (as uploaded from Excel) so the client can draw them in the same grid format
+const getTimetableLayouts = async (req, res) => {
+    try {
+        const docs = await TimetableUpload.find().sort({ semesterNo: 1, section: 1 }).lean();
+        res.json(docs.map(({ _id, __v, uploaded_by, ...rest }) => ({ id: String(_id), ...rest })));
+    } catch (err) {
+        console.error('getTimetableLayouts error:', err);
+        res.status(500).json({ error: 'Failed to fetch timetable layouts' });
+    }
+};
+
+// Re-check every stored timetable against each other
+const getTimetableClashes = async (req, res) => {
+    try {
+        const stored = await TimetableUpload.find().lean();
+        res.json({
+            timetables: stored.map(t => t.label).sort(),
+            clashes: detectClashes(stored)
+        });
+    } catch (err) {
+        console.error('getTimetableClashes error:', err);
+        res.status(500).json({ error: 'Failed to check timetable clashes' });
     }
 };
 
@@ -335,6 +287,7 @@ const seedData = async (req, res) => {
     try {
         await Booking.deleteMany({});
         await Timetable.deleteMany({});
+        await TimetableUpload.deleteMany({});
         res.json({ message: 'Database seeded and reset successfully' });
     } catch (err) {
         console.error('seedData error:', err);
@@ -428,6 +381,7 @@ const deleteTimetableSemester = async (req, res) => {
 
         // Delete Timetable slot entries for this semester
         const ttResult = await Timetable.deleteMany({ semester });
+        await TimetableUpload.deleteMany({ label: semester });
         
         // Delete all auto-generated bookings with status TIMETABLE and this semester
         const bResult = await Booking.deleteMany({ 
@@ -450,6 +404,7 @@ const deleteTimetableSemester = async (req, res) => {
 const deleteAllTimetables = async (req, res) => {
     try {
         const ttResult = await Timetable.deleteMany({});
+        await TimetableUpload.deleteMany({});
         const bResult = await Booking.deleteMany({ status: 'TIMETABLE' });
 
         res.json({
@@ -467,7 +422,9 @@ module.exports = {
     addTimetable, 
     blockResource, 
     syncTimetable, 
-    uploadTimetableExcel, 
+    uploadTimetableExcel,
+    getTimetableClashes,
+    getTimetableLayouts,
     seedData, 
     getUsers, 
     deleteUser,
